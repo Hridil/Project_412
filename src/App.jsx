@@ -25,6 +25,7 @@ import {
   normalizeDate,
   normalizeTime
 } from './services/supabaseClient.js';
+import { appMediator, MEDIATOR_EVENTS } from './services/appMediator.js';
 
 // Modals
 import ClientDossierModal from './components/modals/ClientDossierModal.jsx';
@@ -263,6 +264,15 @@ export default function App() {
   const [breathPhaseIndex, setBreathPhaseIndex] = useState(0);
   const [breathCycle, setBreathCycle] = useState(1);
   const [somaticLevel, setSomaticLevel] = useState(3);
+
+  // Register domain colleagues with the central AppMediator on mount
+  useEffect(() => {
+    const colleagueNames = ['auth', 'clients', 'consultants', 'carePlans', 'appointments', 'notifications'];
+    colleagueNames.forEach((name) => appMediator.registerColleague(name, { role: name }));
+    return () => {
+      colleagueNames.forEach((name) => appMediator.unregisterColleague(name));
+    };
+  }, []);
 
   // Synchronize data from Supabase on mount
   useEffect(() => {
@@ -711,7 +721,7 @@ export default function App() {
     }
   };
 
-  // Administrator Handlers: Permanently Remove Client or Consultant from System
+  // Administrator Handlers: Permanently Remove Client or Consultant from System via Mediator
   const handleAdminRemoveClient = async (client) => {
     if (!client) return;
     const clientId = client.id;
@@ -722,54 +732,15 @@ export default function App() {
     // 1. Record in persistent removal registry to block future local & remote logins
     const updatedRemoved = recordRemovedAccount(client);
 
-    // 2. Remove from local state and clean up linked references
-    setS((prev) => {
-      const nextAcc = (prev.acc || []).filter(
-        (a) =>
-          !isAccountRemoved(a, updatedRemoved) &&
-          String(a.id) !== String(clientUid) &&
-          String(a.client_id) !== String(clientId) &&
-          (a.email || '').trim().toLowerCase() !== clientEmail
-      );
-      const nextCl = (prev.cl || []).filter(
-        (c) =>
-          !isAccountRemoved(c, updatedRemoved) &&
-          String(c.id) !== String(clientId) &&
-          String(c.uid) !== String(clientUid) &&
-          (c.email || '').trim().toLowerCase() !== clientEmail
-      );
-      const nextPl = (prev.pl || []).filter(
-        (p) =>
-          String(p.cid) !== String(clientId) &&
-          String(p.client_id) !== String(clientId) &&
-          String(p.uid) !== String(clientUid) &&
-          (p.client_email || '').trim().toLowerCase() !== clientEmail
-      );
-      const nextAp = (prev.ap || []).filter(
-        (a) =>
-          String(a.cid) !== String(clientId) &&
-          String(a.uid) !== String(clientUid)
-      );
-      const nextFl = (prev.fl || []).filter(
-        (f) =>
-          String(f.cid) !== String(clientId) &&
-          String(f.uid) !== String(clientUid)
-      );
-      const nextNf = (prev.nf || []).filter(
-        (n) => String(n.to) !== String(clientUid) && String(n.to) !== String(clientId)
-      );
-
-      return {
-        ...prev,
-        removedAccounts: updatedRemoved,
-        cl: nextCl,
-        acc: nextAcc,
-        pl: nextPl,
-        ap: nextAp,
-        fl: nextFl,
-        nf: nextNf
-      };
-    });
+    // 2. Coordinate cross-domain removal across colleagues (cl, acc, pl, ap, fl, nf) via Mediator
+    setS((prev) =>
+      appMediator.notify(
+        'admin',
+        MEDIATOR_EVENTS.ADMIN_CLIENT_REMOVED,
+        { client, removedAccounts: updatedRemoved, isRemovedFn: isAccountRemoved },
+        prev
+      )
+    );
 
     // 3. Immediately invalidate active session if removed client is currently logged in
     if (
@@ -807,38 +778,15 @@ export default function App() {
     // 1. Record in persistent removal registry to block future local & remote logins
     const updatedRemoved = recordRemovedAccount(consultant);
 
-    // 2. Remove from local state and unassign their caseload
-    setS((prev) => {
-      const nextAcc = (prev.acc || []).filter(
-        (a) =>
-          !isAccountRemoved(a, updatedRemoved) &&
-          String(a.id) !== String(consUid) &&
-          String(a.consultant_id) !== String(consId) &&
-          (a.email || '').trim().toLowerCase() !== consEmail
-      );
-      const nextCons = (prev.consultants || []).filter(
-        (c) =>
-          !isAccountRemoved(c, updatedRemoved) &&
-          String(c.id) !== String(consId) &&
-          String(c.uid) !== String(consUid) &&
-          (c.email || '').trim().toLowerCase() !== consEmail
-      );
-      const nextCl = (prev.cl || []).map((c) =>
-        String(c.assignedConsultantId) === String(consId) ||
-        String(c.assignedConsultantId) === String(consUid) ||
-        String(c.consultant_id) === String(consId)
-          ? { ...c, assignedConsultantId: null, consultant_id: null }
-          : c
-      );
-
-      return {
-        ...prev,
-        removedAccounts: updatedRemoved,
-        consultants: nextCons,
-        acc: nextAcc,
-        cl: nextCl
-      };
-    });
+    // 2. Coordinate consultant removal & caseload unassignment across colleagues via Mediator
+    setS((prev) =>
+      appMediator.notify(
+        'admin',
+        MEDIATOR_EVENTS.ADMIN_CONSULTANT_REMOVED,
+        { consultant, removedAccounts: updatedRemoved, isRemovedFn: isAccountRemoved },
+        prev
+      )
+    );
 
     // 3. Immediately invalidate active session if removed practitioner is currently logged in
     if (
@@ -1235,25 +1183,14 @@ export default function App() {
     const a = S.ap.find((x) => x.id === id);
     if (!a) return;
     const dateStr = getNowDateString();
-    setS((prev) => {
-      const updatedAp = prev.ap.map((x) => {
-        const isMatch =
-          x.id === id ||
-          (normalizeDate(x.date) === normalizeDate(a.date) &&
-            normalizeTime(x.time) === normalizeTime(a.time) &&
-            String(x.consultant_id || '').replace(/^u/i, '') === String(a.consultant_id || '').replace(/^u/i, '') &&
-            String(x.cid || x.uid || '').replace(/^u/i, '') === String(a.cid || a.uid || '').replace(/^u/i, ''));
-        return isMatch ? { ...x, status: 'CONFIRMED' } : x;
-      });
-      return {
-        ...prev,
-        ap: deduplicateAppointments(updatedAp),
-        nf: [
-          { id: uid(), to: a.uid, msg: `Your session on ${a.date} at ${a.time} is now confirmed.`, date: dateStr, read: false },
-          ...prev.nf
-        ]
-      };
-    });
+    setS((prev) =>
+      appMediator.notify(
+        U?.role || 'consultant',
+        MEDIATOR_EVENTS.APPOINTMENT_STATUS_CHANGED,
+        { id, appointment: a, status: 'CONFIRMED', dateStr, actorRole: U?.role },
+        prev
+      )
+    );
     showToast('Session confirmed by consultant');
 
     if (isSupabaseConfigured()) {
@@ -1280,31 +1217,14 @@ export default function App() {
     const a = S.ap.find((x) => x.id === id);
     if (!a || !window.confirm('Are you sure you want to cancel this session?')) return;
     const dateStr = getNowDateString();
-    setS((prev) => {
-      const updatedAp = prev.ap.map((x) => {
-        const isMatch =
-          x.id === id ||
-          (normalizeDate(x.date) === normalizeDate(a.date) &&
-            normalizeTime(x.time) === normalizeTime(a.time) &&
-            String(x.consultant_id || '').replace(/^u/i, '') === String(a.consultant_id || '').replace(/^u/i, '') &&
-            String(x.cid || x.uid || '').replace(/^u/i, '') === String(a.cid || a.uid || '').replace(/^u/i, ''));
-        return isMatch ? { ...x, status: 'CANCELLED' } : x;
-      });
-      return {
-        ...prev,
-        ap: deduplicateAppointments(updatedAp),
-        nf: [
-          {
-            id: uid(),
-            to: U.role === 'client' ? (a.consultant_id || 'cons') : a.uid,
-            msg: `Session on ${a.date} at ${a.time} was cancelled.`,
-            date: dateStr,
-            read: false
-          },
-          ...prev.nf
-        ]
-      };
-    });
+    setS((prev) =>
+      appMediator.notify(
+        U?.role || 'client',
+        MEDIATOR_EVENTS.APPOINTMENT_STATUS_CHANGED,
+        { id, appointment: a, status: 'CANCELLED', dateStr, actorRole: U?.role },
+        prev
+      )
+    );
     showToast('Session cancelled');
 
     if (isSupabaseConfigured()) {
@@ -1392,29 +1312,14 @@ export default function App() {
       done: false,
       created_at: new Date().toISOString()
     };
-    const notifs = [
-      {
-        id: uid(),
-        to: clientUid,
-        msg: `New care plan action step assigned: ${newPlan.title}`,
-        date: dateStr,
-        read: false
-      }
-    ];
-    if (c.id && String(c.id) !== String(clientUid)) {
-      notifs.push({
-        id: uid(),
-        to: String(c.id),
-        msg: `New care plan action step assigned: ${newPlan.title}`,
-        date: dateStr,
-        read: false
-      });
-    }
-    setS((prev) => ({
-      ...prev,
-      pl: [newPlan, ...prev.pl],
-      nf: [...notifs, ...prev.nf]
-    }));
+    setS((prev) =>
+      appMediator.notify(
+        'consultant',
+        MEDIATOR_EVENTS.CARE_PLAN_ASSIGNED,
+        { plan: newPlan, client: c, dateStr },
+        prev
+      )
+    );
     e.target.reset();
     showToast('Care action step added');
   };
@@ -1424,20 +1329,14 @@ export default function App() {
     if (!p) return;
     const nextDone = !p.done;
     const dateStr = getNowDateString();
-    setS((prev) => ({
-      ...prev,
-      pl: prev.pl.map((x) => (x.id === id ? { ...x, done: nextDone } : x)),
-      nf: [
-        {
-          id: uid(),
-          to: 'cons',
-          msg: `${U.name}${nextDone ? ' completed action step: ' : ' reopened: '}${p.title}`,
-          date: dateStr,
-          read: false
-        },
-        ...prev.nf
-      ]
-    }));
+    setS((prev) =>
+      appMediator.notify(
+        U?.role || 'client',
+        MEDIATOR_EVENTS.CARE_PLAN_TOGGLED,
+        { id, actorName: U?.name, dateStr },
+        prev
+      )
+    );
     showToast(nextDone ? 'Goal marked complete' : 'Goal reopened');
   };
 

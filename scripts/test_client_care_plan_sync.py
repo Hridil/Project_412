@@ -38,8 +38,9 @@ def test_app_care_plan_logic():
     assert "person_id: c.person_id || null" in app, "Missing person_id in newPlan"
     assert "client_email: c.email || ''" in app, "Missing client_email in newPlan"
 
-    # 3. Client notification
-    assert "New care plan action step assigned" in app, "Missing client notification on plan assignment"
+    # 3. Client notification (mediated via AppMediator)
+    mediator = check_file("src/services/appMediator.js")
+    assert "New care plan action step assigned" in (app + mediator), "Missing client notification on plan assignment"
     print("  ✓ App.jsx care plan assignment logic verified.")
 
 def test_client_goals_view():
